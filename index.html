@@ -2754,16 +2754,27 @@ function buildScissors() {
   const gripM = new THREE.MeshStandardMaterial({ color: 0xff6a3d, roughness: 0.42 });
   const smearMat = new THREE.MeshStandardMaterial({ map: SMEAR.tex, transparent: true, roughness: 0.38, metalness: 0.05, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
   const halves = [1, -1].map((s, i) => {
-    const h = new THREE.Group(); h.position.y = i * 0.03;
+    const h = new THREE.Group(); h.position.y = i * 0.042;
     const sh = new THREE.Shape(); sh.moveTo(-0.06, 0); sh.lineTo(1.0, s * 0.012); sh.quadraticCurveTo(0.5, s * 0.22, -0.06, s * 0.16); sh.lineTo(-0.06, 0);
     const bg = new THREE.ExtrudeGeometry(sh, { depth: 0.04, bevelEnabled: false }); bg.rotateX(-Math.PI / 2);
     h.add(new THREE.Mesh(bg, steel));
     const smear = new THREE.Mesh(bg, smearMat); smear.renderOrder = 3; h.add(smear);
-    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.17, 0.05, 10, 26), gripM); ring.rotation.x = -Math.PI / 2; ring.position.set(-0.42, 0.014, -s * 0.16); h.add(ring);
-    const shank = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.032, 0.06), gripM); shank.position.set(-0.2, 0.014, -s * 0.07); shank.rotation.y = s * 0.42; h.add(shank);
+    // Across the pivot from its own blade, each loop swings outward as the blades open.
+    const ringRadius = 0.17, gripX = -0.46, gripZ = s * 0.225;
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(ringRadius, 0.05, 10, 26), gripM);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.set(gripX, 0.02, gripZ);
+    h.add(ring);
+    h.userData.grip = ring;
+    const gripDistance = Math.hypot(gripX, gripZ), shankLength = gripDistance - ringRadius;
+    const shank = new THREE.Mesh(new THREE.BoxGeometry(shankLength, 0.032, 0.06), gripM);
+    const midpoint = shankLength / (2 * gripDistance);
+    shank.position.set(gripX * midpoint, 0.02, gripZ * midpoint);
+    shank.rotation.y = Math.atan2(gripZ, -gripX);
+    h.add(shank);
     g.add(h); return h;
   });
-  const screw = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.09, 14), steel); screw.position.y = 0.02; g.add(screw);
+  const screw = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.11, 14), steel); screw.position.y = 0.041; g.add(screw);
   g.userData.halves = halves; g.visible = false; scene.add(g); return g;
 }
 function setScissors(open) { const [a, b] = SCI.userData.halves; a.rotation.y = open * 0.5; b.rotation.y = -open * 0.5; }
@@ -2988,9 +2999,22 @@ function followWound(F, dt) { // straight along the view the whole time: it slid
   const face = fq.m.face ? fq.m.face.getWorldPosition(V3()) : w.clone();
   const g = G.camGame, dir = g.pos.clone().sub(g.target).normalize(), D = g.pos.distanceTo(g.target);
   const tgt = w.clone().lerp(face, 0.4), span = Math.max((F.u1 - F.u0) * G.cut.sc + 0.9, w.distanceTo(face) * 1.35 + 0.95, 1.85);
-  const d = clamp(span / (2 * Math.tan(g.fov * Math.PI / 360) * Math.min(1, camera.aspect || 0.5)) * 1.05, D * 0.22, D * 0.8);
+  const halfFovTan = Math.tan(g.fov * Math.PI / 360);
+  let d = clamp(span / (2 * halfFovTan * Math.min(1, camera.aspect || 0.5)) * 1.05, D * 0.22, D * 0.8);
   const Fo = F.follow || (F.follow = { t: 0, tgt: null, d: 0 }); Fo.t += dt; if (!Fo.tgt) { Fo.tgt = camCur.target.clone(); Fo.d = camCur.pos.distanceTo(camCur.target); }
-  const k = clamp(dt * 2.6); Fo.tgt.lerp(tgt, k); Fo.d = lerp(Fo.d, d, k);
+  const k = clamp(dt * 2.6); Fo.tgt.lerp(tgt, k);
+  if (F.style === 'scissors' && !F.parts) {
+    // Keep both finger loops inside the side edges of the close-up.
+    const right = V3().setFromMatrixColumn(camera.matrixWorld, 0);
+    const slope = halfFovTan * camera.aspect * 0.96;
+    for (const half of SCI.userData.halves) {
+      const grip = half.userData.grip, offset = grip.getWorldPosition(V3()).sub(Fo.tgt);
+      const { radius, tube } = grip.geometry.parameters;
+      const outerRadius = (radius + tube) * SCI.scale.x;
+      d = Math.max(d, offset.dot(dir) + (Math.abs(offset.dot(right)) + outerRadius * Math.hypot(1, slope)) / slope);
+    }
+  }
+  Fo.d = lerp(Fo.d, d, k);
   G.camTo = null; G.camT = 1; camCur.target.copy(Fo.tgt); camCur.pos.copy(Fo.tgt).addScaledVector(dir, Fo.d); camCur.fov = g.fov; applyCam();
 }
 function woundCam(p) { // straight in along the view, no turning: the cut fills the screen
