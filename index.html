@@ -741,7 +741,7 @@ const INSET = 4; // the play area is always this wide; more cells just means sma
 function buildTray(n, group, withShadow = true) {
   disposeGroup(group);
   const rail = BOARD.rail, S = INSET + rail * 2, h = INSET / 2;
-  if (withShadow) { const shadow = blobMesh(S + 1.6, S + 1.8, 0.42); shadow.position.set(0.12, 0.004, 0.25); group.add(shadow); }
+  if (withShadow) { const shadow = blobMesh(S + 1.6, S + 1.8, 0.42); shadow.name = 'tray-shadow'; shadow.position.set(0.12, 0.004, 0.25); group.add(shadow); }
   const base = new THREE.Mesh(new THREE.BoxGeometry(S - 0.06, BOARD.surf, S - 0.06), woodDark); base.position.y = BOARD.surf / 2; group.add(base);
   const insetMat = new THREE.MeshStandardMaterial({ map: insetTexture(n), roughness: 0.85 }); insetMat.userData.ownMap = true;
   const inset = new THREE.Mesh(new THREE.PlaneGeometry(INSET, INSET), insetMat); inset.userData.ownMat = true;
@@ -1551,6 +1551,7 @@ const G = {
   N: 4, pieces: [], rackScale: 0.6, moves: [], discarded: 0,
   hold: null, selected: null, guide: null,
   modeT: 0, layout: null, camFrom: null, camTo: null, camT: 1, camDur: 1,
+  restartSweep: null, restartQueued: false, restartLidUntil: 0,
   sensorHold: 0, lidPrevTarget: 0, lidClosing: false,
   clearShown: false, cutsLeft: 0, cutsTotal: 0, cut: null, plan: {}, nextId: 0,
   clock: 0, frontier: 1, replay: false, // clock: one tick per attempt, so what was thrown away keeps ageing even when a level is played again
@@ -1703,6 +1704,12 @@ function resize() {
   if (G.pieces.length) {
     computeLayout(false); BIN.root.position.set(BIN.tgt.x, 0, BIN.tgt.z);
     for (const p of G.pieces) if ((p.state === 'rack' || p.state === 'pant') && p.m) { p.wp.copy(p.spot); p.sc = G.rackScale; }
+    if (G.restartSweep) {
+      for (const e of G.restartSweep.entries) if (!e.p.discarded) {
+        if (e.onBoard) gridWorld(e.p, e.p.pos, e.from);
+        else e.from.copy(e.p.spot);
+      }
+    }
     if (G.mode === 'title') setCam(G.camIntro);
     else if (G.mode === 'intro') { if (G.introCamStarted && G.camT < 1) G.camTo = G.camGame; else if (G.introCamStarted) setCam(G.camGame); else setCam(G.camIntro); }
     else if (G.mode === 'lift') { const tc = towerCam(TOWER.height + (G.lift && !G.lift.landed ? G.lift.d.h : 0)); if (G.camT < 1) G.camTo = tc; else setCam(tc); }
@@ -1768,7 +1775,7 @@ function addPuddle(pos, ci, size) {
     size = Math.min(size, 0.1);
   }
   for (const q of PUD) if (q.ci === ci && Math.hypot(q.mesh.position.x - pos.x, q.mesh.position.z - pos.z) < q.r * 0.95 + size * 0.6 && Math.abs(q.mesh.position.y - y) < 0.05) { q.r = Math.min(Math.sqrt(q.r * q.r + size * size * 0.45), q.max); q.mesh.scale.set(q.r, 1, q.r * q.sq); q.t = 0; return; }
-  if (PUD.length > 80) { const o = PUD.shift(); scene.remove(o.mesh); o.mesh.material.dispose(); }
+  if (PUD.length > 80) { const o = PUD.shift(); o.mesh.parent.remove(o.mesh); o.mesh.material.dispose(); }
   const mat = new THREE.MeshBasicMaterial({ map: PUD_TEX, color: juiceColor(ci), transparent: true, opacity: 0.95, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
   const mesh = new THREE.Mesh(PUD_GEO, mat); mesh.position.set(pos.x, y + 0.006, pos.z); mesh.rotation.y = Math.random() * TAU; mesh.renderOrder = 1;
   const q = { mesh, t: 0, r: size, ci, max: y > BOARD.surf + 0.05 ? 0.13 : Math.max(0.32, size * 4.5), sq: rand(0.75, 1) }; mesh.scale.set(size, 1, size * q.sq); scene.add(mesh); PUD.push(q);
@@ -2093,7 +2100,8 @@ function startIntro(fromTitle) {
     const dur = 0.45 + 0.08 * Math.min(nBin, 10);
     near.forEach((c, i) => { if (i === 0 || (i < 3 && c.d < R0 + 1.6)) c.p.run.flinch = { dur: dur * rand(0.92, 1.08) }; });
   }
-  if (fromTitle === 'tower') { camMove(G.camIntro, 1.5, smoother); G.introCamAt = 1.75; }
+  if (fromTitle === 'restart') { camMove(G.camIntro, 0.85, smoother); G.introCamAt = 1.0; }
+  else if (fromTitle === 'tower') { camMove(G.camIntro, 1.5, smoother); G.introCamAt = 1.75; }
   else { if (fromTitle !== 'keepcam') setCam(G.camIntro); G.introCamAt = 0.75; G.camTo = null; G.camT = 1; }
   refreshStains();
   say(''); controls();
@@ -3092,7 +3100,7 @@ function updateBin(dt) {
   const armed = G.mode === 'dispose';
   if (armed && (near || G.dropping)) G.sensorHold = G.dropping ? 0.55 : 0.35;
   G.sensorHold -= dt;
-  const target = (armed && (near || G.dropping || G.sensorHold > 0)) || G.peekLid ? 1 : 0;
+  const target = (armed && (near || G.dropping || G.sensorHold > 0)) || G.restartSweep || G.time < G.restartLidUntil || G.peekLid ? 1 : 0;
   if (target !== G.lidPrevTarget) {
     if (target === 1) { SND.sensor && SND.sensor(); SND.motor && SND.motor(true); }
     else { SND.motor && SND.motor(false); G.lidClosing = true; }
@@ -3119,7 +3127,7 @@ function updateBin(dt) {
   if (G.mode === 'title' || !shut) BINS.knockQ.length = 0;
   if (BIN.open < 0.03 && !G.dropping && target === 0 && G.lidClosing === false && G.needCompact) { binCompact(BIN.floorY + 2.0); G.needCompact = false; saveBin(); }
   if (lockBlinkT > 0) { lockBlinkT -= dt; setLed(Math.floor(lockBlinkT * 8) % 2 ? 'locked' : 'off'); }
-  else setLed(armed ? 'ready' : 'off');
+  else setLed(armed || G.restartSweep ? 'ready' : 'off');
   const aw = 14, az = 0.35; const wa = -aw * aw * BIN.wobble - 2 * az * aw * BIN.wobbleV; BIN.wobbleV += wa * dt; BIN.wobble += BIN.wobbleV * dt;
   BIN.body.rotation.x = BIN.wobble; BIN.body.rotation.z = BIN.wobble * 0.6 * Math.sin(BIN.wobAxis);
   BIN.body.scale.set(1 + BIN.wobble * 0.3, 1 - Math.abs(BIN.wobble) * 0.6, 1 + BIN.wobble * 0.3);
@@ -3168,11 +3176,15 @@ function updateFlies(dt, open) {
 }
 
 /* ---------- 17. disposal + what stays in the bin ---------- */
-function startDrop(p) {
-  const k = p.sc / BIN.scale * BIN_SHRINK;
-  const pose = choosePose(p, k), pts = pieceSamples(p, k, pose.q);
+function binLanding(p, k, pose) {
+  const pts = pieceSamples(p, k, pose.q);
   let y = restOn(pts, pose.x, pose.z), guard = 0;
   while (y + maxY(pts) > BIN.H - 0.3 && BINS.items.length && guard++ < 40) { const old = BINS.items.shift(); disposeModel(old.p); BINS.merged++; setSludge(Math.min(BIN.floorY + 0.5, BIN.floorY + 0.06 + BINS.merged * 0.01)); binRestack(); y = restOn(pts, pose.x, pose.z); }
+  return { k, pose, pts, y };
+}
+function startDrop(p) {
+  const k = p.sc / BIN.scale * BIN_SHRINK;
+  const { pose, pts, y } = binLanding(p, k, choosePose(p, k));
   p.state = 'drop'; p.pos = null; setMood(p, 'fall'); p.look = null;
   G.dropping = p; G.selected = null; hideGuide();
   const root = p.m.root; root.updateMatrixWorld(true);
@@ -3201,13 +3213,16 @@ function updateDrop(p, dt) {
     if (k >= 1) landInBin(p);
   }
 }
-function landInBin(p) {
-  const D = p.drop; const root = p.m.root;
+function storeBinPiece(p, D) {
+  const root = p.m.root; p.m.shadow.visible = false;
   BIN.pile.add(root); root.position.set(D.pose.x, D.y, D.pose.z); root.quaternion.copy(D.pose.q); root.scale.setScalar(D.k);
   hmStamp(D.pts, D.pose.x, D.y, D.pose.z);
-  p.state = 'bin'; p.discarded = true; p.drop = null; G.dropping = null; p.pos = null;
+  p.state = 'bin'; p.discarded = true; p.drop = null; p.pos = null;
   const it = { p, ld: G.clock, k: D.k, pose: D.pose, y: D.y };
-  BINS.items.push(it); binLook(it); saveBin();
+  BINS.items.push(it); binLook(it);
+}
+function landInBin(p) {
+  storeBinPiece(p, p.drop); G.dropping = null; saveBin();
   G.discarded++; binKick(0.035); SND.thud && SND.thud();
   if (p.hasFace) setTimeout(() => SND.whimper && SND.whimper(p, 1), 180);
   for (const q of G.pieces) if (q.state === 'rack') { q.flinch = G.time; }
@@ -3275,7 +3290,10 @@ function binRecord(it) {
   return Object.assign(base, { cells: p.cells, w: p.w, h: p.h });
 }
 function saveBin() {
-  try { localStorage.setItem('bp.bin', JSON.stringify({ v: 1, merged: BINS.merged, items: BINS.items.map(binRecord) })); } catch (e) { }
+  const items = BINS.items.map(binRecord);
+  // Restart is committed on confirmation, even if the tab closes before the last block lands.
+  if (G.restartSweep) for (const entry of G.restartSweep.entries) if (!entry.p.discarded) items.push(binRecord(entry));
+  try { localStorage.setItem('bp.bin', JSON.stringify({ v: 1, merged: BINS.merged, items })); } catch (e) { }
 }
 function binPieceFrom(r) {
   let p;
@@ -3301,6 +3319,80 @@ function loadBin() {
 function binLevelStart() {
   for (const it of BINS.items) binLook(it);
   binCompact(BIN.floorY + 2.0); saveBin();
+}
+
+// One last look at the tray before the next cast arrives.
+function beginRestartSweep() {
+  G.restartQueued = false;
+  if (G.dropping) landInBin(G.dropping);
+  deselect(); hideGuide(); G.moves.length = 0;
+  G.mode = 'restart'; G.modeT = 0;
+  document.body.classList.add('cinema');
+  const entries = live().filter(p => p.m).map(p => {
+    const onBoard = !!p.pos, root = p.m.root;
+    const k = G.rackScale / BIN.scale * BIN_SHRINK, pose = choosePose(p, k);
+    p.tw = null; p.state = 'sweep'; p.tmpUntil = 0;
+    if (p.hasFace) setMood(p, onBoard ? boardMood(p) : 'scared');
+    return { p, onBoard, from: root.position.clone(), scale: p.sc, heading: p.heading, k, pose, ld: G.clock };
+  });
+  entries.sort((a, b) => a.from.distanceToSquared(BIN.root.position) - b.from.distanceToSquared(BIN.root.position));
+  const shadow = BOARD.group.getObjectByName('tray-shadow');
+  scene.add(shadow); // keep the shadow on the floor as the tray tips
+  for (const q of PUD) if (q.mesh.position.y >= BOARD.surf) STAIN.group.add(q.mesh);
+  G.restartSweep = { entries, shadow, tipped: false, nextThud: 0 };
+  lockBlinkT = 0; camMove(G.camGame, 0.45);
+  saveBin(); controls(); say();
+}
+function updateRestartSweep(dt) {
+  const sweep = G.restartSweep, t = G.modeT, bin = BIN.root.position;
+  const tilt = 0.43 * smoother((t - 0.58) / 0.52);
+  const axis = V3(bin.z, 0, -bin.x).normalize();
+  BOARD.group.quaternion.setFromAxisAngle(axis, tilt);
+  BOARD.group.position.y = BOARD.S * 0.5 * (Math.abs(axis.x) + Math.abs(axis.z)) * Math.sin(tilt);
+  STAIN.group.quaternion.copy(BOARD.group.quaternion); STAIN.group.position.copy(BOARD.group.position);
+  if (!sweep.tipped && tilt > 0) {
+    sweep.tipped = true; SND.bonk();
+    const witness = sweep.entries.find(e => e.onBoard && e.p.hasFace);
+    if (witness) SND.gasp(witness.p);
+  }
+  const rim = BIN.H * BIN.scale;
+  for (const [i, e] of sweep.entries.entries()) {
+    const p = e.p;
+    if (p.discarded) continue;
+    const u = clamp((t - 0.78 - 0.58 * i / Math.max(1, sweep.entries.length - 1)) / 1.32);
+    const root = p.m.root, aware = !e.onBoard || sweep.tipped;
+    if (p.hasFace) {
+      setMood(p, aware ? (u > 0.52 ? 'fall' : 'shock') : boardMood(p));
+      p.look = aware ? bin : camera.position;
+      poseArms(p, aware ? (u ? 'flail' : 'scared') : 'hide', dt);
+    }
+    poseLegs(p, u ? 'kick' : e.onBoard ? 'hide' : 'brake', dt);
+    root.position.copy(e.from);
+    if (e.onBoard) root.position.applyQuaternion(BOARD.group.quaternion).add(BOARD.group.position);
+    const travel = smooth(u / 0.78), lip = smooth((u - 0.24) / 0.49);
+    root.position.x = lerp(root.position.x, bin.x, travel);
+    root.position.z = lerp(root.position.z, bin.z, travel);
+    root.position.y = lerp(root.position.y * (1 - travel), rim + 0.52 * BIN.scale, lip)
+      + Math.sin(Math.PI * lip) * 0.36 - (0.94 * BIN.scale) * easeIn((u - 0.77) / 0.23);
+    root.quaternion.setFromEuler(_e.set(0, e.heading, 0));
+    if (e.onBoard) root.quaternion.premultiply(BOARD.group.quaternion);
+    BIN.body.getWorldQuaternion(_q).multiply(e.pose.q);
+    root.quaternion.slerp(_q, lip);
+    p.sc = lerp(e.scale, e.k * BIN.scale, lip); root.scale.setScalar(p.sc);
+    p.wp.copy(root.position); updateFace(p, dt);
+    placeShadow(p, 0, root.position.y); p.m.shadow.visible = u < 0.65 && (!e.onBoard || u > 0.32);
+    if (u >= 1) {
+      storeBinPiece(p, binLanding(p, e.k, e.pose));
+      if (t >= sweep.nextThud) { SND.thud(); binKick(0.025); sweep.nextThud = t + 0.10; }
+    }
+  }
+  if (sweep.entries.some(e => !e.p.discarded)) return;
+  BOARD.group.rotation.set(0, 0, 0); BOARD.group.position.y = 0; BOARD.group.add(sweep.shadow);
+  STAIN.group.rotation.set(0, 0, 0); STAIN.group.position.y = 0;
+  for (const q of PUD) if (q.mesh.parent === STAIN.group) scene.add(q.mesh);
+  G.restartSweep = null;
+  G.restartLidUntil = G.time + 0.72; // the runners' first footsteps overlap the still-open lid
+  setupLevel(G.level); startIntro('restart');
 }
 
 /* ---------- 18. beat (board complete) ---------- */
@@ -3506,6 +3598,11 @@ function loadTower() {
 /* ---------- 20. per-frame game update ---------- */
 function updateGame(dt) {
   G.time += dt; G.modeT += dt;
+  if (G.restartQueued && G.mode !== 'intro' && !G.cut) beginRestartSweep();
+  if (G.mode === 'restart') {
+    updateRestartSweep(dt); updateBin(dt); updateParticles(dt);
+    return;
+  }
   if (G.mode === 'intro') {
     separation(dt);
     if (G.modeT > G.introCamAt && !G.introCamStarted) { G.introCamStarted = true; camMove(G.camGame, 3.55, smoother); }
@@ -3985,7 +4082,7 @@ const SND = (() => {
 /* ---------- 22. UI ---------- */
 let sayTimer = 0;
 function defaultHint() {
-  if (G.mode === 'intro' || G.mode === 'lift' || G.mode === 'title' || G.mode === 'beat' || G.mode === 'cleared') return '';
+  if (G.mode === 'intro' || G.mode === 'restart' || G.mode === 'lift' || G.mode === 'title' || G.mode === 'beat' || G.mode === 'cleared') return '';
   if (G.mode === 'dispose') return '쓸모없는 블록은 쓰레기통에 버리세요.';
   if (G.cut) return G.cut.mode === 'choose' ? '자를 블록을 고르세요.' : G.cut.mode === 'aim' ? '자를 곳에 선을 그으세요. 자르면 되돌릴 수 없습니다.' : '';
   if (G.guide) return G.guide.kind === 'cut' ? '가위를 누르고 점선대로 자르세요.' : G.guide.kind === 'place' ? '반짝이는 블록을 점선 자리에 놓아 보세요.' : '반짝이는 블록을 잠깐 판 밖으로 빼 보세요.';
@@ -4026,6 +4123,7 @@ soundUI();
 function pauseGame() {
   if (G.paused || G.mode === 'title' || $('#clearDlg').classList.contains('open')) return; // the clear card already stops play; a pause card would open hidden under it
   replayButtons();
+  $('#restartBtn').disabled = $('#replayBtn').disabled = !!G.restartSweep || G.restartQueued;
   if (G.hold) { const h = G.hold; endDrag(h.lastX, h.lastY, true); }
   if (G.cut && G.cut.stroke) { G.cut.stroke = null; clearCutPreview(); clearTrail(); }
   G.paused = true; $('#pauseDlg').classList.add('open'); SND.suspend();
@@ -4038,7 +4136,11 @@ function restartLevel() {
   closeModals(); G.paused = false; last = performance.now(); SND.unlock();
   $('#redoBtn').classList.remove('nudge');
   if (G.lift) { settleLift(); return; } // the picture is already saved on the tower
-  playLevel(G.level);
+  if (G.restartSweep || G.restartQueued) return;
+  if (G.clearShown) { playLevel(G.level); return; }
+  if (G.cut && G.cut.mode !== 'anim') exitCutMode();
+  if (G.cut || G.mode === 'intro') { G.restartQueued = true; return; }
+  beginRestartSweep();
 }
 // what was thrown away stays in the bin; a finished picture that is being left goes on the tower first
 function commitPicture() {
