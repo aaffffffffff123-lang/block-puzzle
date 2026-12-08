@@ -129,7 +129,7 @@ nav button.nudge{animation:nudge .9s ease-in-out infinite;border-color:#ff8a5c;c
   </div>
   <div id="levelLabel">레벨 1</div>
   <nav>
-    <button id="undoBtn" aria-label="되돌리기" title="되돌리기" disabled><svg viewBox="0 0 24 24"><path d="M9 6 4 11l5 5"/><path d="M4.5 11H14a5.5 5.5 0 0 1 0 11h-3"/></svg></button>
+    <button id="undoBtn" aria-label="마지막 배치 되돌리기" title="마지막 배치 되돌리기" disabled><svg viewBox="0 0 24 24"><path d="M9 6 4 11l5 5"/><path d="M4.5 11H14a5.5 5.5 0 0 1 0 11h-3"/></svg></button>
     <button id="redoBtn" aria-label="이 판 다시 하기" title="이 판 다시 하기" disabled><svg viewBox="0 0 24 24"><path d="M20.5 4.5v5h-5"/><path d="M19.4 14.3A7.8 7.8 0 1 1 17.6 6.2l2.9 3.3"/></svg></button>
     <button id="soundBtn" aria-label="소리" title="소리"><svg viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor" stroke-width="1.6"/><path id="waves" d="M15.5 9q2.2 3 0 6M18.5 6.5q4 5.5 0 11"/></svg></button>
     <button id="pauseBtn" aria-label="일시정지" title="일시정지"><svg viewBox="0 0 24 24"><path d="M8.5 6v12M15.5 6v12" stroke-width="3.2"/></svg></button>
@@ -2403,7 +2403,7 @@ function startHoldVisual(p) {
 function dragTo(cx, cy) {
   const h = G.hold; const p = h.p; h.lastX = cx; h.lastY = cy;
   const dist = Math.hypot(cx - h.sx, cy - h.sy);
-  if (!h.moved) { if (dist < (h.touch ? 7 : 4)) return; h.moved = true; if (p.state === 'board') { p.boardPrev = p.pos; } startHoldVisual(p); if (G.selected && G.selected !== p) deselect(); }
+  if (!h.moved) { if (dist < (h.touch ? 7 : 4)) return; h.moved = true; startHoldVisual(p); if (G.selected && G.selected !== p) deselect(); }
   const n = G.N, cs = BOARD.cs;
   const off = h.touch ? Math.min(1, dist / 40) * Math.min(90, stageEl.clientHeight * 0.1) : 0;
   const lift = 0.55;
@@ -2486,9 +2486,9 @@ function returnHome(p, h) {
 }
 function boardMood(p) { return p.isPart ? 'bitter' : 'proud'; }
 function putDown(p, pos, h, fromTap) {
-  const prev = h && h.from ? h.from : (p.boardPrev || null);
-  if (!samePlace(prev, pos)) { G.moves.push({ p, prev }); }
-  p.pos = { ...pos }; p.boardPrev = null; hideGuide();
+  const prev = h ? h.from : p.pos;
+  if (!samePlace(prev, pos)) G.moves.push({ p, prev: prev ? { ...prev } : null });
+  p.pos = { ...pos }; hideGuide();
   const to = gridWorld(p, pos);
   const finish = () => {
     p.state = 'board'; p.placedAt = G.time; setMood(p, boardMood(p)); SND.place && SND.place(p);
@@ -2512,13 +2512,16 @@ function removeFromBoard(p, fromTap, h) {
 function undo() {
   if (!G.moves.length || G.discarded > 0 || !(G.mode === 'play' || G.mode === 'dispose' || G.mode === 'beat') || G.hold || G.dropping || G.cut) return;
   const wasFull = isFull();
-  const { p, prev } = G.moves.pop(); hideGuide(); G.selected = null;
+  const { p, prev } = G.moves[G.moves.length - 1];
+  if (prev && !fits(p, prev.x, prev.y)) { say('이전 자리에 다른 블록이 있습니다.', true); return; }
+  G.moves.pop(); hideGuide(); G.selected = null;
   SND.undo && SND.undo();
   if (wasFull) leaveBeat();
   p.pos = prev ? { ...prev } : null;
   if (prev) { const to = gridWorld(p, prev); flyTo(p, V3(to.x, 0, to.z), BOARD.cs, 0.28, { toBoard: true, arc: 0.5, done: () => { p.state = 'board'; p.placedAt = G.time; setMood(p, boardMood(p)); } }); }
   else flyTo(p, p.spot, G.rackScale, 0.3, { arc: 0.7, done: () => { p.state = 'rack'; setMood(p, baseRackMood(p)); } });
-  refreshRackMoods(); updateCount(); controls(); say();
+  refreshRackMoods(); updateCount(); controls();
+  say(prev ? '블록을 이전 칸으로 되돌렸습니다.' : '블록을 판 밖으로 되돌렸습니다.');
 }
 
 /* ghost + guide */
@@ -3048,7 +3051,7 @@ function performCut(p, seam) {
   // swap the block for its pieces
   const gi = G.pieces.indexOf(p), ri = G.rackOrder.indexOf(p);
   G.pieces.splice(gi, 1, ...out); G.rackOrder.splice(ri < 0 ? G.rackOrder.length : ri, ri < 0 ? 0 : 1, ...out);
-  G.moves = G.moves.filter(mv => mv.p !== p);
+  G.moves.length = 0; // A completed cut starts a new placement history.
   disposeModel(p); p.state = 'gone';
   F.p = out.find(q => q.hasFace) || out[0];
   return out;
@@ -3984,7 +3987,7 @@ let sayTimer = 0;
 function defaultHint() {
   if (G.mode === 'intro' || G.mode === 'lift' || G.mode === 'title' || G.mode === 'beat' || G.mode === 'cleared') return '';
   if (G.mode === 'dispose') return '쓸모없는 블록은 쓰레기통에 버리세요.';
-  if (G.cut) return G.cut.mode === 'choose' ? '자를 블록을 고르세요.' : G.cut.mode === 'aim' ? '자를 곳에 선을 그으세요.' : '';
+  if (G.cut) return G.cut.mode === 'choose' ? '자를 블록을 고르세요.' : G.cut.mode === 'aim' ? '자를 곳에 선을 그으세요. 자르면 되돌릴 수 없습니다.' : '';
   if (G.guide) return G.guide.kind === 'cut' ? '가위를 누르고 점선대로 자르세요.' : G.guide.kind === 'place' ? '반짝이는 블록을 점선 자리에 놓아 보세요.' : '반짝이는 블록을 잠깐 판 밖으로 빼 보세요.';
   if (G.selected) return G.selected.pos ? '옮길 칸을 누르거나, 판 밖을 눌러 빼세요.' : '블록을 놓을 칸을 누르세요.';
   return '블록을 끌어 빈칸 없이 판을 채우세요.';
