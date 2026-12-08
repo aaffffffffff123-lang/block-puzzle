@@ -2068,7 +2068,7 @@ function setupLevel(L) {
 
 /* ---------- 13. intro: the crowd ---------- */
 function startIntro(fromTitle) {
-  G.mode = 'intro'; G.modeT = 0; document.body.classList.add('cinema');
+  G.mode = 'intro'; G.modeT = 0; G.introCamStarted = false; document.body.classList.add('cinema');
   G.clock++; saveClock(); binLevelStart(); // one more attempt: everything in the bin is one step older
   const lay = G.layout, S = lay.S;
   for (const p of G.pieces) {
@@ -3189,8 +3189,7 @@ function mergeOldestBinPiece() {
   setSludge(Math.min(BIN.floorY + 0.5, BIN.floorY + 0.06 + BINS.merged * 0.01));
   binRestack();
 }
-function binLanding(p, k, pose) {
-  const pts = pieceSamples(p, k, pose.q);
+function binLanding(p, k, pose, pts = pieceSamples(p, k, pose.q)) {
   let y = restOn(pts, pose.x, pose.z), guard = 0;
   while (y + maxY(pts) > BIN.H - 0.3 && BINS.items.length && guard++ < 40) {
     mergeOldestBinPiece();
@@ -3353,9 +3352,13 @@ function beginRestartSweep() {
   const entries = live().filter(p => p.m).map(p => {
     const onBoard = !!p.pos, root = p.m.root;
     const k = G.rackScale / BIN.scale * BIN_SHRINK, pose = choosePose(p, k);
+    const pts = pieceSamples(p, k, pose.q);
+    // Keep the lowest corner clear of even the raised lid while crossing the rim.
+    const entryY = BIN.H + 2.4 - Math.min(0, evalOrient(pieceCorners(p), pose.q).miny * k);
+    const reach = (Math.hypot(p.w, p.h) * 0.5 + 0.5) * p.sc;
     p.tw = null; p.state = 'sweep'; p.tmpUntil = 0;
     if (p.hasFace) setMood(p, onBoard ? boardMood(p) : 'scared');
-    return { p, onBoard, from: root.position.clone(), scale: p.sc, heading: p.heading, k, pose, ld: G.clock };
+    return { p, onBoard, from: root.position.clone(), scale: p.sc, heading: p.heading, k, pose, pts, entryY, reach, ld: G.clock };
   });
   entries.sort((a, b) => a.from.distanceToSquared(BIN.root.position) - b.from.distanceToSquared(BIN.root.position));
   const shadow = BOARD.group.getObjectByName('tray-shadow');
@@ -3377,7 +3380,6 @@ function updateRestartSweep(dt) {
     const witness = sweep.entries.find(e => e.onBoard && e.p.hasFace);
     if (witness) SND.gasp(witness.p);
   }
-  const rim = BIN.H * BIN.scale;
   for (const [i, e] of sweep.entries.entries()) {
     const p = e.p;
     if (p.discarded) continue;
@@ -3386,25 +3388,39 @@ function updateRestartSweep(dt) {
     if (p.hasFace) {
       setMood(p, aware ? (u > 0.52 ? 'fall' : 'shock') : boardMood(p));
       p.look = aware ? bin : camera.position;
-      poseArms(p, aware ? (u ? 'flail' : 'scared') : 'hide', dt);
+      poseArms(p, aware && u < 0.64 ? (u ? 'flail' : 'scared') : 'hide', dt);
     }
-    poseLegs(p, u ? 'kick' : e.onBoard ? 'hide' : 'brake', dt);
+    poseLegs(p, u >= 0.64 ? 'hide' : u ? 'kick' : e.onBoard ? 'hide' : 'brake', dt);
     root.position.copy(e.from);
     if (e.onBoard) root.position.applyQuaternion(BOARD.group.quaternion).add(BOARD.group.position);
-    const travel = smooth(u / 0.78), lip = smooth((u - 0.24) / 0.49);
-    root.position.x = lerp(root.position.x, bin.x, travel);
-    root.position.z = lerp(root.position.z, bin.z, travel);
-    root.position.y = lerp(root.position.y * (1 - travel), rim + 0.52 * BIN.scale, lip)
-      + Math.sin(Math.PI * lip) * 0.36 - (0.94 * BIN.scale) * easeIn((u - 0.77) / 0.23);
+    const rise = easeOut(u / 0.44), cross = smooth((u - 0.44) / 0.26), fall = easeIn((u - 0.70) / 0.30);
+    let landed;
+    let y = e.entryY + 0.25 * Math.sin(Math.PI * clamp(u / 0.70));
+    if (fall > 0) {
+      const landing = binLanding(p, e.k, e.pose, e.pts);
+      y = lerp(e.entryY, landing.y, fall);
+      if (u >= 1) landed = landing;
+    }
+    const target = BIN.body.localToWorld(V3(e.pose.x, y, e.pose.z));
+    // Distant pieces can travel as they rise. Ones beside the bin must lift first.
+    const dist = Math.hypot(root.position.x - target.x, root.position.z - target.z);
+    const approach = clamp(1 - (2 * BIN.scale + e.reach) / Math.max(0.001, dist));
+    const travel = lerp(approach * smooth(u / 0.54), 1, cross);
+    root.position.x = lerp(root.position.x, target.x, travel);
+    root.position.z = lerp(root.position.z, target.z, travel);
+    root.position.y = lerp(root.position.y, target.y, rise);
     root.quaternion.setFromEuler(_e.set(0, e.heading, 0));
     if (e.onBoard) root.quaternion.premultiply(BOARD.group.quaternion);
     BIN.body.getWorldQuaternion(_q).multiply(e.pose.q);
-    root.quaternion.slerp(_q, lip);
-    p.sc = lerp(e.scale, e.k * BIN.scale, lip); root.scale.setScalar(p.sc);
+    root.quaternion.slerp(_q, rise);
+    p.sc = lerp(e.scale, e.k * BIN.scale, rise); root.scale.setScalar(p.sc);
+    if (rise === 1) {
+      p.m.body.position.set(0, 0, 0); p.m.body.rotation.set(0, 0, 0); p.m.body.scale.set(1, 1, 1);
+    }
     p.wp.copy(root.position); updateFace(p, dt);
     placeShadow(p, 0, root.position.y); p.m.shadow.visible = u < 0.65 && (!e.onBoard || u > 0.32);
-    if (u >= 1) {
-      storeBinPiece(p, binLanding(p, e.k, e.pose));
+    if (landed) {
+      storeBinPiece(p, landed);
       if (t >= sweep.nextThud) { SND.thud(); binKick(0.025); sweep.nextThud = t + 0.10; }
     }
   }
@@ -3629,7 +3645,7 @@ function updateGame(dt) {
     separation(dt);
     if (G.modeT > G.introCamAt && !G.introCamStarted) { G.introCamStarted = true; camMove(G.camGame, 3.55, smoother); }
     let done = true; for (const p of G.pieces) { if (p.state === 'run') { updateRun(p, dt); done = false; } else if (p.state === 'pant' && p.pantT < 0.9) done = false; }
-    if (done && G.camT >= 1) { G.mode = 'play'; G.modeT = 0; G.introCamStarted = false; document.body.classList.remove('cinema'); say(); controls(); cutUI(); if (G.cutsTotal && !cutKnown()) say('가위로 블록을 잘라서 끼울 수 있습니다.'); }
+    if (done && G.introCamStarted && G.camT >= 1) { G.mode = 'play'; G.modeT = 0; document.body.classList.remove('cinema'); say(); controls(); cutUI(); if (G.cutsTotal && !cutKnown()) say('가위로 블록을 잘라서 끼울 수 있습니다.'); }
   } else if (G.mode === 'beat') updateBeat(dt);
   else if (G.mode === 'cleared') { if (G.modeT > 0.9 && BIN.open < 0.05 && !G.clearShown) showClear(); }
   else if (G.mode === 'lift') updateLift(dt);
