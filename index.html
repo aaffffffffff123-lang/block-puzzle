@@ -2425,23 +2425,34 @@ function dragTo(cx, cy) {
   const home = G.rackScale; const sc = lerp(home, cs, blend);
   const yG = (overBoardXZ(aim.x, aim.z) ? BOARD.surf : 0) + lift + TOP * sc;
   const aim2 = planeHit(cx, cy - off, yG) || aim;
-  // near the bin the piece slides along the same screen ray up to its hovering height over the rim,
-  // so under the finger it looks the same but it never sinks behind the bin wall
-  const aimH = planeHit(cx, cy - off, binHoverY(sc) + lift - 0.5 + TOP * sc);
-  let wB = 0;
-  if (aimH) { const b = BIN.root.position, R = 1.08 * BIN.scale; wB = smooth(1 - (Math.hypot(aimH.x - b.x, aimH.z - b.z) - R * 0.9) / (R * 1.1)); }
-  const P = wB > 0 ? aim2.clone().lerp(aimH, wB) : aim2;
-  p.sc = sc;
-  const wx = P.x - (h.grip.x - p.w / 2) * sc, wz = P.z - (h.grip.z - p.h / 2) * sc;
-  p.wp.set(wx, wB > 0 ? P.y - yG : 0, wz);
   h.overBoard = edge <= 0.75 && !isFull();
+  const heldLift = h.overBoard ? 0.55 : 0.5;
+  const gripX = (h.grip.x - p.w / 2) * sc, gripZ = (h.grip.z - p.h / 2) * sc;
+  const low = aim2;
+  low.x -= gripX; low.z -= gripZ;
+  const reach = carryRadius(p, sc), hoverY = carryHeight(sc, reach);
+  const high = planeHit(cx, cy - off, hoverY + TOP * sc);
+  let rise = 0;
+  if (high) {
+    high.x -= gripX; high.z -= gripZ;
+    // Any point on the viewing ray between hand heights could be inside the shell.
+    // Finish lifting before even the edge of an off-centre piece reaches it.
+    rise = smooth(1 - binPathGap(low, high, reach) / (1.08 * BIN.scale));
+    low.lerp(high, rise);
+  }
+  const wx = low.x, wz = low.z;
+  p.sc = sc; p.wp.set(wx, rise * (hoverY - heldLift), wz);
+  p.m.root.position.set(wx, p.wp.y + heldLift, wz);
+  p.m.root.scale.setScalar(sc);
   const x = (wx - p.w / 2 * sc) / cs + n / 2, y = (wz - p.h / 2 * sc) / cs + n / 2;
   h.cand = h.overBoard ? localDrop(p, x, y, h.cand) : null;
   const raw = h.overBoard ? { x: Math.round(x), y: Math.round(y) } : null;
   showGhost(p, h.cand || raw, !!h.cand);
 }
 function endDrag(cx, cy, cancelled) {
-  const h = G.hold; G.hold = null; const p = h.p;
+  const h = G.hold;
+  if (!cancelled && h.moved && (cx !== h.lastX || cy !== h.lastY)) dragTo(cx, cy);
+  G.hold = null; const p = h.p;
   try { canvas.releasePointerCapture(h.pid); } catch (er) { }
   hideGhost(p);
   for (const q of G.pieces) q.pickMe = null;
@@ -2477,13 +2488,30 @@ function tapPlace(p, cx, cy) {
 }
 function flyTo(p, to, toScale, dur, opt = {}) {
   const from = p.wp.clone(); if (p.state === 'held' && !opt.toBoard) from.y += 0.5; // keep the height it had in the hand (tweens to the board carry their own lift)
+  let carryY = 0;
+  if (p.state === 'held') {
+    const sc = Math.max(p.sc, toScale), reach = carryRadius(p, sc);
+    if (binPathGap(from, to, reach) <= 0) {
+      from.copy(p.m.root.position);
+      carryY = Math.max(from.y, carryHeight(sc, reach));
+    }
+  }
   p.state = 'tween';
-  p.tw = { from, to: to.clone(), s0: p.sc, s1: toScale, t: 0, dur, arc: opt.arc ?? 0.6, lift: 0, done: opt.done, toBoard: opt.toBoard, arms: opt.arms };
+  p.tw = { from, to: to.clone(), s0: p.sc, s1: toScale, t: 0, dur, carryY, arc: opt.arc ?? 0.6, lift: 0, done: opt.done, toBoard: opt.toBoard, arms: opt.arms };
 }
 function updateTween(p, dt) {
   const tw = p.tw; tw.t += dt; const k = clamp(tw.t / tw.dur), e = smooth(k);
-  p.wp.lerpVectors(tw.from, tw.to, e); p.sc = lerp(tw.s0, tw.s1, e);
-  tw.lift = Math.sin(k * Math.PI) * tw.arc + (tw.toBoard ? (1 - e) * 0.55 : 0);
+  p.sc = lerp(tw.s0, tw.s1, e);
+  if (tw.carryY) {
+    // A cancelled or missed drop must clear the wall on the way home, too.
+    const liftEnd = 0.25 * clamp((tw.carryY - tw.from.y) / tw.carryY);
+    p.wp.lerpVectors(tw.from, tw.to, smooth((k - liftEnd) / (0.65 - liftEnd)));
+    p.wp.y = k < liftEnd ? lerp(tw.from.y, tw.carryY, smooth(k / liftEnd))
+      : lerp(tw.carryY, tw.to.y, smooth((k - 0.65) / 0.35));
+  } else {
+    p.wp.lerpVectors(tw.from, tw.to, e);
+    tw.lift = Math.sin(k * Math.PI) * tw.arc + (tw.toBoard ? (1 - e) * 0.55 : 0);
+  }
   if (k >= 1) { const d = tw.done; p.tw = null; d && d(); }
 }
 function returnHome(p, h) {
@@ -3104,6 +3132,15 @@ function finishCut(F) {
 
 /* ---------- 16. sensor bin ---------- */
 function binHoverY(sc) { return BIN.root.position.y + BIN.H * BIN.scale + 0.75 * sc + 0.45; } // where a piece is held over the bin (its base)
+function carryRadius(p, sc) { return (Math.hypot(p.w, p.h) * 0.5 + 0.35) * sc; }
+function carryHeight(sc, reach) {
+  return Math.max(binHoverY(sc), BIN.root.position.y + BIN.H * BIN.scale + 0.55 + reach * 0.5);
+}
+function binPathGap(from, to, reach) {
+  const b = BIN.root.position, dx = to.x - from.x, dz = to.z - from.z;
+  const t = clamp(((b.x - from.x) * dx + (b.z - from.z) * dz) / Math.max(1e-8, dx * dx + dz * dz));
+  return Math.hypot(from.x + t * dx - b.x, from.z + t * dz - b.z) - 1.08 * BIN.scale - reach;
+}
 function binNear(p, forDrop) {
   const b = BIN.root.position; const d = Math.hypot(p.wp.x - b.x, p.wp.z - b.z);
   const R = 1.08 * BIN.scale;
