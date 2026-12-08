@@ -149,7 +149,7 @@ nav button.nudge{animation:nudge .9s ease-in-out infinite;border-color:#ff8a5c;c
 <footer>
   <span id="hint" role="status"></span>
   <div class="tools">
-    <button id="cutBtn" aria-pressed="false" aria-label="가위로 자르기" title="가위로 자르기" hidden><svg viewBox="0 0 24 24"><circle cx="6" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M8.3 7.9 20 18.2M8.3 16.1 20 5.8"/></svg><b id="cutN">1</b></button>
+    <button id="cutBtn" aria-pressed="false" aria-label="가위로 자르기" title="가위로 자르기" hidden><svg viewBox="0 0 24 24"><circle cx="6" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M8.3 7.9 20 18.2M8.3 16.1 20 5.8"/></svg><b id="cutN"></b></button>
     <button id="helpBtn" aria-pressed="false">힌트</button>
     <span id="count"></span>
   </div>
@@ -869,10 +869,13 @@ function pieceTopTexture(p, col) {
 // largest 4:3 face rectangle that sits inside the piece
 function faceRect(p) {
   const keys = new Set(p.cells.map(q => q.join(','))); const m = 0.15;
-  const inside = (x, z) => keys.has(Math.floor(x) + ',' + Math.floor(z));
   const covered = (cx, cz, a) => {
     const hw = a + m, hh = a * 0.75 + m;
-    for (let i = 0; i <= 8; i++) for (let j = 0; j <= 8; j++) { const x = cx - hw + 2 * hw * i / 8, z = cz - hh + 2 * hh * j / 8; if (!inside(Math.min(x, p.w - 1e-4), Math.min(z, p.h - 1e-4)) || x < 0 || z < 0) return false; }
+    for (let x = Math.floor(cx - hw); x < Math.ceil(cx + hw); x++) {
+      for (let z = Math.floor(cz - hh); z < Math.ceil(cz + hh); z++) {
+        if (!keys.has(x + ',' + z)) return false;
+      }
+    }
     return true;
   };
   const cands = [];
@@ -1883,7 +1886,7 @@ function localDrop(p, x, y, prev) {
   if (best && prev && !samePlace(best, prev)) { const pd = Math.hypot(prev.x - x, prev.y - y); if (pd <= .85 && pd - bd < .12 && fits(p, prev.x, prev.y)) return prev; }
   return best;
 }
-// hints: follow the level's own plan while the player's cuts agree with it, otherwise search
+// The generator's solution is a fallback for hints.
 function targetOf(p) {
   const plan = G.plan[p.block]; if (!plan) return { bad: true };
   if (!p.isPart) { if (plan.type === 'whole') return { pos: plan.pos }; if (plan.type === 'decoy') return { pos: null }; return { needCut: plan.seam }; }
@@ -1904,12 +1907,18 @@ function planHint(preferred) {
   return null;
 }
 function unitOf(p) { return solverUnit(p.cells, p.w, p.h, p.canCut ? true : 'part'); }
-function searchHint(preferred) {
+function findHint(preferred) {
   const n = G.N, ps = live();
+  const plan = planHint(preferred);
+  // A plan that preserves the board is already a solution. Only search for
+  // cheaper ones. Before suggesting a removal, try every allowed cut budget.
+  const plannedCuts = ps.filter(p => targetOf(p).needCut).length;
+  const maxCuts = plan && plan.kind !== 'remove' ? plannedCuts - 1 : G.cutsLeft;
+  if (maxCuts < 0) return plan;
   const free = ps.filter(p => !p.pos), occ = new Uint8Array(n * n);
   for (const p of ps) if (p.pos) for (const [x, y] of p.cells) occ[(p.pos.y + y) * n + p.pos.x + x] = 1;
   const units = free.map(unitOf);
-  for (let c = 0; c <= G.cutsLeft; c++) {
+  for (let c = 0; c <= maxCuts; c++) {
     const r = solveTiling(n, occ, units, c, 90000);
     if (r.ok) {
       const whole = r.sol.filter(e => e.cut === undefined); // whole blocks first, the cut last
@@ -1920,14 +1929,15 @@ function searchHint(preferred) {
       return null;
     }
   }
+  if (plan) return plan;
   const allU = ps.map(unitOf);
   for (let c = 0; c <= G.cutsLeft; c++) {
     const r = solveTiling(n, null, allU, c, 90000);
     if (r.ok) { const ok = new Set(r.sol.filter(e => e.cut === undefined && ps[e.ui].pos && ps[e.ui].pos.x === e.x && ps[e.ui].pos.y === e.y).map(e => ps[e.ui])); const w = ps.find(p => p.pos && !ok.has(p)); if (w) return { kind: 'remove', p: w }; }
+    if (c === G.cutsLeft && (r.aborted || r.ok)) return { kind: 'unknown' };
   }
   return { kind: 'stuck' };
 }
-function findHint(preferred) { return planHint(preferred) || searchHint(preferred); }
 function gridWorld(p, pos, out = V3()) { const n = G.N, cs = BOARD.cs; return out.set((-n / 2 + pos.x + p.w / 2) * cs, BOARD.surf, (-n / 2 + pos.y + p.h / 2) * cs); }
 function overBoardXZ(x, z) { const h = INSET / 2 + 0.05; return Math.abs(x) <= h && Math.abs(z) <= h; }
 
@@ -2534,7 +2544,7 @@ function putDown(p, pos, h, fromTap) {
     dustBurst(V3(to.x, BOARD.surf, to.z), 2, 0.4);
     for (const q of G.pieces) if (q.state === 'rack' && !q.isPart) { setMood(q, 'sad', 0.5); q.lookBoardUntil = G.time + 0.6; }
     refreshRackMoods(); updateCount(); controls(); say();
-    if (isFull()) startBeat();
+    if (G.mode === 'play' && isFull()) startBeat();
   };
   if (fromTap || p.state !== 'held') { flyTo(p, V3(to.x, 0, to.z), BOARD.cs, 0.26, { toBoard: true, arc: 0.6, done: finish }); }
   else { p.wp.set(to.x, 0, to.z); p.sc = BOARD.cs; p.state = 'board'; finish(); }
@@ -2647,7 +2657,10 @@ const CUT_Z = 0.7;
 function cutScale(p) { return clamp(Math.min(1, (INSET - 0.3) / Math.max(p.w, p.h)), G.rackScale * 1.2, 1); }
 function cutUI() {
   const b = $('#cutBtn'); if (!b) return;
-  b.hidden = !G.cutsTotal; $('#cutN').textContent = String(G.cutsLeft);
+  b.hidden = !G.cutsTotal;
+  const remaining = '남은 ' + G.cutsLeft + '회';
+  $('#cutN').textContent = remaining;
+  b.setAttribute('aria-label', '가위로 자르기, ' + remaining);
   const on = !!G.cut;
   b.disabled = !on && !(G.mode === 'play' && G.cutsLeft > 0 && !isFull() && !G.dropping);
   b.setAttribute('aria-pressed', on ? 'true' : 'false');
@@ -2684,7 +2697,7 @@ function pickRack(cx, cy, direct) {
 }
 function cutPlaneY() { const c = G.cut; return BOARD.surf + c.hover + TOP * c.sc; }
 function cutPointerDown(e) {
-  const c = G.cut; if (c.mode === 'anim') return;
+  const c = G.cut; if (c.mode === 'anim' || c.stroke) return;
   const hitP = pickRack(e.clientX, e.clientY, c.mode === 'aim');
   if (c.mode === 'choose') { if (hitP) chooseCutTarget(hitP); else say('자를 블록을 고르세요.', true); return; }
   if (c.p.state !== 'cutspot') { if (hitP && hitP !== c.p) chooseCutTarget(hitP); return; }
@@ -2708,8 +2721,10 @@ function cutPointerUp(e, cancelled) {
   const moved = Math.hypot(e.clientX - s.sx, e.clientY - s.sy);
   clearTrail();
   if (cancelled) { clearCutPreview(); return; }
-  if (s.seam) { clearCutPreview(); startCutFx(c.p, s.seam); return; }
   clearCutPreview();
+  const end = planeHit(e.clientX, e.clientY, cutPlaneY());
+  const seam = end && seamFromStroke(c.p, s.a, end);
+  if (seam) { startCutFx(c.p, seam); return; }
   if (moved < 10) {
     const onIt = rayAt(e.clientX, e.clientY).intersectObject(c.p.m.slab, false).length > 0;
     if (!onIt) { returnFromCutSpot(c.p); c.p = null; c.mode = 'choose'; say(); }
@@ -4208,6 +4223,7 @@ $('#helpBtn').addEventListener('click', () => {
   if (G.guide) { hideGuide(); say(); return; }
   const h = findHint(G.selected);
   if (h && h.kind === 'stuck') { say('더 채울 수 없습니다. 다시 하기를 누르세요.', true); $('#redoBtn').classList.add('nudge'); SND.nope(); return; }
+  if (h && h.kind === 'unknown') { say('이 배치에서 힌트를 찾지 못했습니다.', true); return; }
   G.guide = h; if (G.guide) { showGuide(); SND.ui(); } say();
 });
 $('#cutBtn').addEventListener('click', () => {
