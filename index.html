@@ -1558,7 +1558,9 @@ const G = {
 };
 const ELEV = 57 * Math.PI / 180;
 const BIN_AVAIL = 1.7, BIN_SHRINK = 0.72;
-const BINS = { items: [], merged: 0, knockT: 5, knockQ: [], sobT: 9, whimperT: 2, flies: [], buzzLvl: 0 };
+const FLY_AGE = 5;
+const MAX_FLY_SOURCES = 6; // Six rotten blocks already give the full swarm with the lid open.
+const BINS = { items: [], merged: 0, sludgeDates: [], knockT: 5, knockQ: [], sobT: 9, whimperT: 2, flies: [], buzzLvl: 0 };
 
 /* ---------- 7. bin geometry helpers ---------- */
 const ORIENTS = (() => {
@@ -3138,7 +3140,9 @@ function updateBin(dt) {
 }
 function binKick(a) { BIN.wobbleV += a * 40; BIN.wobAxis = Math.random() * TAU; }
 function updateFlies(dt, open) {
-  const rotten = BINS.items.filter(it => binAge(it) >= 5).length;
+  let rotten = 0;
+  for (const it of BINS.items) if (binAge(it) >= FLY_AGE) rotten++;
+  for (const ld of BINS.sludgeDates) if (G.clock - ld >= FLY_AGE) rotten++;
   const lidUp = open && BIN.open > 0.35;
   // with the lid up they swarm over the opening; a shut lid still draws a few, which circle it and land on it
   const want = !rotten ? 0 : lidUp ? Math.min(8, 2 + rotten) : Math.min(3, 1 + ((rotten - 1) >> 1));
@@ -3176,10 +3180,22 @@ function updateFlies(dt, open) {
 }
 
 /* ---------- 17. disposal + what stays in the bin ---------- */
+function mergeOldestBinPiece() {
+  const oldest = BINS.items.shift();
+  // The pile is FIFO, so later discarded blocks can never rot before these.
+  if (BINS.sludgeDates.length < MAX_FLY_SOURCES) BINS.sludgeDates.push(oldest.ld);
+  BINS.merged++;
+  disposeModel(oldest.p);
+  setSludge(Math.min(BIN.floorY + 0.5, BIN.floorY + 0.06 + BINS.merged * 0.01));
+  binRestack();
+}
 function binLanding(p, k, pose) {
   const pts = pieceSamples(p, k, pose.q);
   let y = restOn(pts, pose.x, pose.z), guard = 0;
-  while (y + maxY(pts) > BIN.H - 0.3 && BINS.items.length && guard++ < 40) { const old = BINS.items.shift(); disposeModel(old.p); BINS.merged++; setSludge(Math.min(BIN.floorY + 0.5, BIN.floorY + 0.06 + BINS.merged * 0.01)); binRestack(); y = restOn(pts, pose.x, pose.z); }
+  while (y + maxY(pts) > BIN.H - 0.3 && BINS.items.length && guard++ < 40) {
+    mergeOldestBinPiece();
+    y = restOn(pts, pose.x, pose.z);
+  }
   return { k, pose, pts, y };
 }
 function startDrop(p) {
@@ -3255,9 +3271,7 @@ function binCompact(maxTop) {
   binRestack();
   let guard = 0;
   while (BINS.items.length > 1 && (BINS.items.length > 20 || binTopNow() > maxTop) && guard++ < 60) {
-    const old = BINS.items.shift(); disposeModel(old.p); BINS.merged++;
-    setSludge(Math.min(BIN.floorY + 0.5, BIN.floorY + 0.06 + BINS.merged * 0.01));
-    binRestack();
+    mergeOldestBinPiece();
   }
 }
 function binLook(it) {
@@ -3293,7 +3307,7 @@ function saveBin() {
   const items = BINS.items.map(binRecord);
   // Restart is committed on confirmation, even if the tab closes before the last block lands.
   if (G.restartSweep) for (const entry of G.restartSweep.entries) if (!entry.p.discarded) items.push(binRecord(entry));
-  try { localStorage.setItem('bp.bin', JSON.stringify({ v: 1, merged: BINS.merged, items })); } catch (e) { }
+  try { localStorage.setItem('bp.bin', JSON.stringify({ v: 1, merged: BINS.merged, sludgeDates: BINS.sludgeDates, items })); } catch (e) { }
 }
 function binPieceFrom(r) {
   let p;
@@ -3311,7 +3325,15 @@ function binPieceFrom(r) {
 function loadBin() {
   let data = null; try { data = JSON.parse(localStorage.getItem('bp.bin') || 'null'); } catch (e) { data = null; }
   if (!data || data.v !== 1 || !Array.isArray(data.items)) return;
-  BINS.merged = data.merged || 0; setSludge(Math.min(BIN.floorY + 0.5, BIN.floorY + 0.06 + BINS.merged * 0.01));
+  BINS.merged = data.merged || 0;
+  const tracked = Math.min(BINS.merged, MAX_FLY_SOURCES);
+  BINS.sludgeDates = (Array.isArray(data.sludgeDates) ? data.sludgeDates : []).filter(Number.isSafeInteger).slice(0, tracked);
+  if (BINS.sludgeDates.length < tracked) {
+    // Older saves kept only the count. Compacted pieces are at least as old as the oldest survivor.
+    const oldestSurvivor = data.items.reduce((ld, item) => Number.isSafeInteger(item?.ld) ? Math.min(ld, item.ld) : ld, G.clock);
+    while (BINS.sludgeDates.length < tracked) BINS.sludgeDates.push(oldestSurvivor);
+  }
+  setSludge(Math.min(BIN.floorY + 0.5, BIN.floorY + 0.06 + BINS.merged * 0.01));
   for (const r of data.items) {
     try { const p = binPieceFrom(r); if (!p) continue; BIN.pile.add(p.m.root); BINS.items.push({ p, ld: r.ld, k: r.k, pose: { x: r.x, z: r.z, q: new THREE.Quaternion(r.q[0], r.q[1], r.q[2], r.q[3]) } }); } catch (e) { }
   }
