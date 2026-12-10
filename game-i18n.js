@@ -1,6 +1,10 @@
 /* Shared by games. Supply a message catalog and a game-specific preference key. */
-function createGameI18n({ messages, fallback, storageKey }) {
+function createGameI18n({ messages, fallback, storageKey, aliases = {} }) {
   const supported = tag => Object.prototype.hasOwnProperty.call(messages, tag);
+  const languageTags = new Map(Object.keys(messages).map(tag => [tag.toLowerCase(), tag]));
+  for (const [alias, language] of Object.entries(aliases)) {
+    if (supported(language)) languageTags.set(alias.toLowerCase(), language);
+  }
   let preference = 'auto';
   try {
     const saved = localStorage.getItem(storageKey);
@@ -10,8 +14,13 @@ function createGameI18n({ messages, fallback, storageKey }) {
   function resolveLanguage() {
     if (preference !== 'auto') return preference;
     for (const tag of [...(navigator.languages || []), navigator.language || '']) {
-      const base = tag.toLowerCase().split('-')[0];
-      if (supported(base)) return base;
+      // Try the full tag, then its parents, before the next browser preference.
+      const parts = tag.toLowerCase().split('-');
+      while (parts.length) {
+        const language = languageTags.get(parts.join('-'));
+        if (language) return language;
+        parts.pop();
+      }
     }
     return fallback;
   }
